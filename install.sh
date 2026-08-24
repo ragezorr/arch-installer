@@ -43,6 +43,30 @@ if [ "$PASSWORD" != "$PASSWORD_CONFIRM" ]; then
 fi
 
 echo ""
+echo "=== Choose Desktop Environment ==="
+echo "1) GNOME"
+echo "2) KDE Plasma"
+read -p "Select option (1 or 2) [1]: " DE_CHOICE
+DE_CHOICE=${DE_CHOICE:-1}
+
+if [ "$DE_CHOICE" == "1" ]; then
+    DE_TYPE="gnome"
+elif [ "$DE_CHOICE" == "2" ]; then
+    DE_TYPE="kde"
+else
+    echo "Error: Invalid choice!"
+    exit 1
+fi
+
+echo ""
+echo "=== Choose Swap Type ==="
+echo "1) zRAM (Recommended - 50% of RAM size, compressed)"
+echo "2) Btrfs Swap File (4GB file on disk)"
+echo "3) None"
+read -p "Select option (1-3) [1]: " SWAP_CHOICE
+SWAP_CHOICE=${SWAP_CHOICE:-1}
+
+echo ""
 read -p "WARNING: $DISK will be completely erased. Continue? (y/N): " CONFIRM
 if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
     echo "Aborted."
@@ -71,6 +95,9 @@ btrfs subvolume create /mnt/@
 btrfs subvolume create /mnt/@home
 btrfs subvolume create /mnt/@log
 btrfs subvolume create /mnt/@pkg
+if [ "$SWAP_CHOICE" == "2" ]; then
+    btrfs subvolume create /mnt/@swap
+fi
 umount /mnt
 
 MOUNT_OPTS="noatime,compress=zstd:1,space_cache=v2,subvol="
@@ -80,6 +107,14 @@ mount -o ${MOUNT_OPTS}@home $ROOT_PART /mnt/home
 mount -o ${MOUNT_OPTS}@log $ROOT_PART /mnt/var/log
 mount -o ${MOUNT_OPTS}@pkg $ROOT_PART /mnt/var/cache/pacman/pkg
 mount $BOOT_PART /mnt/boot
+
+if [ "$SWAP_CHOICE" == "2" ]; then
+    echo "==> Setting up Btrfs Swap file..."
+    mkdir -p /mnt/swap
+    mount -o noatime,nodatacow,subvol=@swap $ROOT_PART /mnt/swap
+    btrfs filesystem mkswap -s 4G /mnt/swap/swapfile
+    swapon /mnt/swap/swapfile
+fi
 
 echo "==> 5. Installing base system..."
 pacstrap /mnt base base-devel linux linux-firmware btrfs-progs nano git sudo NetworkManager
@@ -102,6 +137,16 @@ useradd -m -g users -G wheel,storage,power -s /bin/bash $USERNAME
 echo "$USERNAME:$PASSWORD" | chpasswd
 echo "root:$PASSWORD" | chpasswd
 
+# Configure zRAM if chosen
+if [ "$SWAP_CHOICE" == "1" ]; then
+    pacman -S --noconfirm zram-generator
+    cat <<ZRAMCONF > /etc/systemd/zram-generator.conf
+[zram0]
+zram-size = ram / 2
+compression-algorithm = zstd
+ZRAMCONF
+fi
+
 systemctl enable NetworkManager
 bootctl install
 
@@ -115,15 +160,14 @@ cat <<ENTRYCONF > /boot/loader/entries/arch.conf
 title   Arch Linux
 linux   /vmlinuz-linux
 initrd  /initramfs-linux.img
-options root=PARTUUID=$(blkid -s PARTUUID -o value $ROOT_PART) rootflags=subvol=@ rw zswap.enabled=0
+options root=PARTUUID=\$(blkid -s PARTUUID -o value $ROOT_PART) rootflags=subvol=@ rw zswap.enabled=0
 ENTRYCONF
 
 # --- Setup First-Login Post-Install Trigger ---
-cat << 'POSTSCRIPT' > /home/$USERNAME/setup.sh
+cat << POSTSCRIPT > /home/$USERNAME/setup.sh
 #!/bin/bash
 set -e
 
-# Remove self-trigger from .bashrc
 sed -i '/setup.sh/d' ~/.bashrc
 
 echo "==> 1. Installing yay..."
@@ -133,29 +177,38 @@ cd yay
 makepkg -si --noconfirm
 cd ~ && rm -rf yay
 
-echo "==> 2. Installing GNOME desktop, Firefox and system packages..."
+echo "==> 2. Installing Desktop Environment ($DE_TYPE), Firefox and system packages..."
+if [ "$DE_TYPE" == "gnome" ]; then
+    sudo pacman -S --noconfirm gnome gnome-tweaks gdm
+    DM_SERVICE="gdm"
+elif [ "$DE_TYPE" == "kde" ]; then
+    sudo pacman -S --noconfirm plasma-desktop kde-applications sddm
+    DM_SERVICE="sddm"
+fi
+
 sudo pacman -S --noconfirm \
-    gnome gnome-tweaks firefox \
-    xorg-xwayland \
+    firefox xorg-xwayland \
     pipewire pipewire-pulse pipewire-alsa wireplumber \
-    ffmpegthumbnailer gst-plugins-good \
-    fastfetch
+    ffmpegthumbnailer gst-plugins-good fastfetch
 
 echo "==> 3. Installing AUR software..."
-yay -S --noconfirm cliphist gnome-shell-extension-appindicator
+if [ "$DE_TYPE" == "gnome" ]; then
+    yay -S --noconfirm cliphist gnome-shell-extension-appindicator
+elif [ "$DE_TYPE" == "kde" ]; then
+    yay -S --noconfirm cliphist
+fi
 
-echo "==> 4. Enabling GDM service..."
-sudo systemctl enable gdm
+echo "==> 4. Enabling Display Manager (\$DM_SERVICE)..."
+sudo systemctl enable \$DM_SERVICE
 
-echo "==> Post-installation complete! Starting GNOME..."
-rm -- "$0"
-sudo systemctl start gdm
+echo "==> Post-installation complete! Starting graphical environment..."
+rm -- "\$0"
+sudo systemctl start \$DM_SERVICE
 POSTSCRIPT
 
 chmod +x /home/$USERNAME/setup.sh
 chown $USERNAME:users /home/$USERNAME/setup.sh
 
-# Inject trigger into user's .bashrc
 echo '[ -f ~/setup.sh ] && ~/setup.sh' >> /home/$USERNAME/.bashrc
 
 EOF
